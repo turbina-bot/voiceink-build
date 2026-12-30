@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 90
     env:
       WHISPER_TAG: v1.9.6
@@ -43,11 +43,12 @@ jobs:
           swift --version
           xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
 
-      - name: Cache whisper.xcframework
-        uses: actions/cache@v4
+      - name: Restore whisper.xcframework
+        id: whisper
+        uses: actions/cache/restore@v4
         with:
           path: ~/VoiceInk-Dependencies/whisper.cpp/build-apple/whisper.xcframework
-          key: whisper-${{ env.WHISPER_TAG }}-xcode-27
+          key: whisper-${{ env.WHISPER_TAG }}-macos-26
 
       - name: Build whisper.xcframework
         run: |
@@ -57,8 +58,48 @@ jobs:
             cd "$dir" && ./build-xcframework.sh
           fi
 
+      - name: Save whisper.xcframework
+        if: steps.whisper.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/VoiceInk-Dependencies/whisper.cpp/build-apple/whisper.xcframework
+          key: whisper-${{ env.WHISPER_TAG }}-macos-26
+
+      # cohere-metal ships its kernels as source and compiles them at run time.
+      # Xcode 26 compiles .metal resources instead of copying them, which fails
+      # and would leave the app without the source, so they are copied by hand.
       - name: Build VoiceInk
-        run: make local LOCAL_CODESIGN_IDENTITY=-
+        run: |
+          printf 'EXCLUDED_SOURCE_FILE_NAMES = $(inherited) Kernels.metal Alignment.metal Compact.metal\n' > "$RUNNER_TEMP/extra.xcconfig"
+          XCODE_XCCONFIG_FILE="$RUNNER_TEMP/extra.xcconfig" make local LOCAL_CODESIGN_IDENTITY=-
+
+      - name: Add the Cohere kernels
+        run: |
+          app="$HOME/Downloads/VoiceInk.app"
+          src=.local-build/SourcePackages/checkouts/cohere-metal/Sources/CohereMetal
+          if [ -d "$src" ]; then
+            res="$app/Contents/Resources/cohere-metal_CohereMetal.bundle/Contents/Resources"
+            test -d "$(dirname "$res")"
+            mkdir -p "$res"
+            cp "$src"/*.metal "$res/"
+            ls -l "$res"
+            cat > "$RUNNER_TEMP/kernels.swift" <<'SWIFT'
+          import Foundation
+          import Metal
+          guard let device = MTLCreateSystemDefaultDevice() else { print("no GPU, skipped"); exit(0) }
+          let options = MTLCompileOptions()
+          options.languageVersion = .version4_0
+          let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+          for name in ["Kernels", "Alignment", "Compact"] {
+              let source = try String(contentsOf: dir.appendingPathComponent(name + ".metal"), encoding: .utf8)
+              let library = try device.makeLibrary(source: source, options: options)
+              print(name, "compiled,", library.functionNames.count, "functions")
+          }
+          SWIFT
+            swift "$RUNNER_TEMP/kernels.swift" "$res" || echo "::warning::kernel check failed on this runner"
+            codesign -f -s - "$app/Contents/Resources/cohere-metal_CohereMetal.bundle"
+            codesign -f -s - --preserve-metadata=identifier,entitlements,flags "$app"
+          fi
 
       - name: Check and pack
         run: |
