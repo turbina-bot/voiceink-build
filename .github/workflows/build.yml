@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 90
     env:
       WHISPER_TAG: v1.9.6
@@ -47,7 +47,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/VoiceInk-Dependencies/whisper.cpp/build-apple/whisper.xcframework
-          key: whisper-${{ env.WHISPER_TAG }}-macos-26
+          key: whisper-${{ env.WHISPER_TAG }}-xcode-27
 
       - name: Build whisper.xcframework
         run: |
