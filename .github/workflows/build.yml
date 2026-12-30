@@ -1,0 +1,79 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/build.yml]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: VoiceInk tag, for example v2.31. Empty means the latest release.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      WHISPER_TAG: v1.9.6
+    steps:
+      - name: Pick the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ -z "$VERSION" ]; then
+            VERSION=$(gh api repos/Beingpax/VoiceInk/releases/latest --jq .tag_name)
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Check out VoiceInk
+        uses: actions/checkout@v4
+        with:
+          repository: Beingpax/VoiceInk
+          ref: ${{ env.VERSION }}
+          persist-credentials: false
+
+      - name: Check the tools
+        run: |
+          xcodebuild -version
+          swift --version
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Cache whisper.xcframework
+        uses: actions/cache@v4
+        with:
+          path: ~/VoiceInk-Dependencies/whisper.cpp/build-apple/whisper.xcframework
+          key: whisper-${{ env.WHISPER_TAG }}-macos-26
+
+      - name: Build whisper.xcframework
+        run: |
+          dir="$HOME/VoiceInk-Dependencies/whisper.cpp"
+          if [ ! -d "$dir/build-apple/whisper.xcframework" ]; then
+            git clone -q --depth 1 -b "$WHISPER_TAG" https://github.com/ggml-org/whisper.cpp.git "$dir"
+            cd "$dir" && ./build-xcframework.sh
+          fi
+
+      - name: Build VoiceInk
+        run: make local LOCAL_CODESIGN_IDENTITY=-
+
+      - name: Check and pack
+        run: |
+          app="$HOME/Downloads/VoiceInk.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          lipo -archs "$app/Contents/MacOS/VoiceInk"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+          mkdir out
+          ditto -c -k --keepParent "$app" out/VoiceInk.app.zip
+          git rev-parse HEAD > out/SOURCE_COMMIT
+          (cd out && shasum -a 256 VoiceInk.app.zip | tee SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoiceInk-${{ env.VERSION }}
+          path: out
+          compression-level: 0
+          if-no-files-found: error
